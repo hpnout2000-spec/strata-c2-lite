@@ -217,7 +217,7 @@ add_library(ncx_zstd STATIC
 target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
 target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
 # c2: the kernels and the pack reader are compiled once and shared by ncx and its test programs
-add_library(ncx_kern OBJECT ncx/ncx_kernels.cu ncx/ncx_c2_trunk.cu ncx/ncx_c2_trunk_pp.cu ncx/ncx_c2_experts.cu ncx/ncx_c2_experts_pp.cu ncx/ncx_c2_gdp_pp.cu ncx/ncx_pack.cpp)
+add_library(ncx_kern OBJECT ncx/ncx_kernels.cu ncx/ncx_c2_trunk.cu ncx/ncx_c2_trunk_pp.cu ncx/ncx_c2_experts.cu ncx/ncx_c2_experts_pp.cu ncx/ncx_c2_gdp_pp.cu ncx/ncx_c2_ablate.cu ncx/ncx_pack.cpp)
 target_include_directories(ncx_kern PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR} ${_engine_root}/include ${_engine_root})
 target_link_libraries(ncx_kern PUBLIC CUDA::cudart CUDA::cublas Threads::Threads ncx_zstd)
 target_compile_options(ncx_kern PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>
@@ -313,11 +313,14 @@ endif()
 # c2: the test programs of the kernels.  They need a card and real weights, so they are not built by default:
 #   cmake --build <folder> --target ncx_c2_trunk_test
 # What each one checks, its arguments and what "pass" looks like are at the top of its source.  The kernels are those of ncx, same options.
-set(_ncx_c2_tests ncx_c2_trunk_test ncx_c2_trunk_pp_test ncx_c2_experts_test ncx_c2_experts_pp_test ncx_c2_dsa_pp_test)
+set(_ncx_c2_tests ncx_c2_trunk_test ncx_c2_trunk_pp_test ncx_c2_experts_test ncx_c2_experts_pp_test ncx_c2_dsa_pp_test ncx_c2_ablate_test)
 foreach(_t ${_ncx_c2_tests})
   add_executable(${_t} EXCLUDE_FROM_ALL ncx/${_t}.cu $<TARGET_OBJECTS:ncx_kern>)
   target_link_libraries(${_t} PRIVATE nemochonk_core ncx_zstd)
 endforeach()
+add_executable(ncx_ablate_host_test EXCLUDE_FROM_ALL ncx/ncx_ablate_host_test.cpp)
+target_include_directories(ncx_ablate_host_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx)
+target_compile_features(ncx_ablate_host_test PRIVATE cxx_std_20)
 target_sources(ncx_c2_dsa_pp_test PRIVATE ncx/ncx_c2_dsa_pp.cu)  # with the --use_fast_math set on this file for ncx
 # GDP: ncx_c2_gdp_former.cu holds the function that was replaced, and ncx_kern defines the same kernels, so ncx_kern stays out
 add_executable(ncx_c2_gdp_pp_test EXCLUDE_FROM_ALL ncx/ncx_c2_gdp_pp_test.cu ncx/ncx_c2_gdp_pp.cu ncx/ncx_c2_gdp_former.cu)

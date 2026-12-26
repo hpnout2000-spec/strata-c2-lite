@@ -107,6 +107,7 @@ int main(int argc, char** argv) {
             if (std::sscanf(s.c_str(), "%dx%d", &th, &tw) != 2) th = tw = 0;
         } else if (a == "--cpu") mode = "cpu";
         else if (a == "--gpu") mode = "gpu";
+        else if (a == "--dynamic") mode = "dynamic";
         else if (a == "--auto") mode = "auto";
         else if (a == "--fp32") fp32 = true, tf32 = false;
         else if (a == "--bf16") fp32 = tf32 = false;
@@ -152,10 +153,12 @@ int main(int argc, char** argv) {
         }
     }
     std::string why;
-    const bool gpu = ncx_vision_pick_gpu(mode, dev, &why);
+    const NcxVisionExecMode vmode = ncx_vision_pick_mode(mode, dev, &why);
+    const bool gpu = (vmode != NcxVisionExecMode::Cpu);
     if (!gpu) why += std::string(", ") + ncx_vision_cpu_isa();
     std::printf("image %dx%d -> %d patches, %d tokens; path: %s (%s), activations %s\n", h, w, (h / 14) * (w / 14), (h / 28) * (w / 28),
-                gpu ? "GPU" : "CPU", why.c_str(), !fp32 ? "bf16" : (tf32 && gpu) ? "fp32, TF32 GEMMs" : "fp32");
+                vmode == NcxVisionExecMode::DynamicGpu ? "DYNAMIC-GPU" : (gpu ? "GPU" : "CPU"), why.c_str(),
+                !fp32 ? "bf16" : (tf32 && gpu) ? "fp32, TF32 GEMMs" : "fp32");
     NcxVision vis;
     vis.cuda_device = dev;
     vis.threads = threads;
@@ -163,9 +166,13 @@ int main(int argc, char** argv) {
     vis.allow_tf32 = tf32;
     std::string err;
     double t0 = now_ms();
-    if (!vis.load(pack, gpu, err)) {
+    if (!vis.load_mode(pack, vmode, err)) {
         std::fprintf(stderr, "load failed: %s\n", err.c_str());
         return 1;
+    }
+    if (vis.is_dynamic()) {
+        const size_t ws = vis.dynamic_workspace_bytes(h, w);
+        std::printf("dynamic workspace for %dx%d: %.1f MiB (%zu B)\n", h, w, ws / 1048576.0, ws);
     }
     const double load_ms = now_ms() - t0;
     std::vector<uint16_t> out;

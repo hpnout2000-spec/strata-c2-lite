@@ -8,6 +8,12 @@ Starts Contour C2-Lite: an OpenAI- and Anthropic-compatible server and a chat pa
   -Port N                 another port
   -Context N              another context, prompt and answer together (at most 262144)
   -Model PATH             another file than the one given to setup.ps1, for this start
+  -Ablate PATH            runtime ablation vector file (.ablate / refusal-direction.bin), for this start only (never saved to config.json)
+  -AblateScale VALUES     ablation scale (single float or comma-separated per-rank floats, e.g. 1.75 or 1.75,0.8)
+  -AblateLayers SPEC      0-based blk.N layer list/range (e.g. 0-39, 8-35, 19,22,25)
+  -AblateMode MODE        auto (default), delta (Maya-compatible), or stream
+  -Vision PATH            Pixtral vision encoder (.gguf mmproj or .strata Vision pack)
+  -VisionMode MODE        auto (default: dynamic GPU on <22 GiB, resident GPU on >=22 GiB), dynamic, gpu, or cpu
   -Set NCX_X=1,NCX_Y=0    environment variables of the engine, for this start (list: HOW-IT-WORKS.md)
   -Wait N                 seconds to wait for the model (default 1800; a server that stops is noticed at once)
 
@@ -18,6 +24,12 @@ param(
     [int]$Port = 0,
     [int]$Context = 0,
     [string]$Model = '',
+    [string]$Ablate = '',
+    [string]$AblateScale = '',
+    [string]$AblateLayers = '',
+    [ValidateSet('', 'auto', 'delta', 'stream')][string]$AblateMode = '',
+    [string]$Vision = '',
+    [ValidateSet('', 'auto', 'dynamic', 'gpu', 'cpu')][string]$VisionMode = '',
     [string[]]$Set = @(),
     [int]$Wait = 1800
 )
@@ -56,7 +68,23 @@ $run = [ordered]@{
 foreach ($p in $cfg.server.PSObject.Properties) { $run[$p.Name] = $p.Value }
 if ($Effort) { $run.reasoning_effort = $Effort }
 $run.env = $variables
-$run.args = @('--model', $Model, '--ctx', "$Context", '--max-ctx', "$Context") + @($cfg.engine_args)
+$ablateArgs = @()
+if ($Ablate) {
+    if (-not (Test-Path -LiteralPath $Ablate -PathType Leaf)) { Write-Output "Missing ablation file: $Ablate"; exit 1 }
+    $Ablate = (Resolve-Path -LiteralPath $Ablate).ProviderPath
+    $ablateArgs += @('--ablate', $Ablate)
+    if ($AblateScale)  { $ablateArgs += @('--ablate-scale', $AblateScale) }
+    if ($AblateLayers) { $ablateArgs += @('--ablate-layers', $AblateLayers) }
+    if ($AblateMode)   { $ablateArgs += @('--ablate-mode', $AblateMode) }
+}
+$visionArgs = @()
+if ($Vision) {
+    if (-not (Test-Path -LiteralPath $Vision -PathType Leaf)) { Write-Output "Missing vision file: $Vision"; exit 1 }
+    $Vision = (Resolve-Path -LiteralPath $Vision).ProviderPath
+    $visionArgs += @('--vision', $Vision)
+    if ($VisionMode) { $visionArgs += @('--vision-mode', $VisionMode) }
+}
+$run.args = @('--model', $Model, '--ctx', "$Context", '--max-ctx', "$Context") + @($cfg.engine_args) + $ablateArgs + $visionArgs
 New-Item -ItemType Directory -Force $Data | Out-Null
 Write-Json $RunFile $run
 $saved = Join-Path $Data 'run.shared-settings.json'          # settings changed from the web page of an earlier run: config.json decides

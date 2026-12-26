@@ -99,10 +99,11 @@ int Engine::c2_rows() const { return c2 ? c2->rows : 0; }
 
 // ---------------------------------------------------------------------------------------------- the graphs
 void Engine::c2_mixer(Layer& l, bool sel, int M) {
+    const int li = (int)(&l - L.data());
     nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, M, H, R, EPS, st, pack.is_gguf, nullptr);
     if (l.mixer == 1) {
         run_gdp(l, M, true);
-        qlin_write(l.gdp.wo, d_gdp_onorm, M, false, l.a_write, l.a_ret, d_mixer, nullptr);
+        qlin_write(l.gdp.wo, d_gdp_onorm, M, false, l.a_write, l.a_ret, d_mixer, nullptr, li);
         return;
     }
     Dsa& d = l.dsa;
@@ -119,7 +120,7 @@ void Engine::c2_mixer(Layer& l, bool sel, int M) {
         ncx::c2::launch_dsa_topk(d_idx_scores, stride, d_idx_topk, dev, DSA_TOPK, M, st);
     }
     ncx::c2::launch_dsa_attention(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sel ? d_idx_topk : nullptr, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, dev, M, st);
-    qlin_write(d.wo, d_dsa_o, M, false, l.a_write, l.a_ret, d_mixer, nullptr);
+    qlin_write(d.wo, d_dsa_o, M, false, l.a_write, l.a_ret, d_mixer, nullptr, li);
 }
 
 // The kernels of graph m for M rows, launched on st (captured by the caller). Same kernels and same order of the arithmetic as forward() with that many rows.
@@ -132,10 +133,12 @@ void Engine::c2_slice(int m, bool sel, int M) {
         if (!raw) ncx::launch_decode_bf16(embed_t->code, d_emb_raw, M, H, embed_t->fwht, d_e8p, d_emb, st);
         nc_embed_to_wide_streams(d_emb, d_streams, M, H, R, st);
     } else {
-        Layer& p = L[(size_t)c.moe[(size_t)m - 1]];
+        const int prev_li = c.moe[(size_t)m - 1];
+        Layer& p = L[(size_t)prev_li];
         ncx::c2::launch_sum(c.d_src + (m - 1), xs.y, c.d_y, d_topk_wts, d_zroute, M, st);
         nc_rmsnorm_bf16(d_zroute, p.latent_norm, d_znorm, M, LAT, EPS, st);
-        qlin_write(p.up, d_znorm, M, false, p.f_write, p.f_ret, d_routed_out, d_shared_out);
+        qlin_write(p.up, d_znorm, M, false, p.f_write, p.f_ret, d_routed_out, d_shared_out, prev_li);
+        maybe_ablate_stream(prev_li, M);
     }
     const int from = m ? c.moe[(size_t)m - 1] + 1 : 0, to = m < nm ? c.moe[(size_t)m] : (int)L.size();
     for (int i = from; i < to; ++i) {
@@ -146,8 +149,9 @@ void Engine::c2_slice(int m, bool sel, int M) {
             qlin(l.d_w1, d_ffn_in, M, d_dense_inter);
             const bool fuse = !l.d_w2.bf;
             if (!fuse) nc_clamped_relu2_inplace(d_dense_inter, (int64_t)M * 12288, CLAMP, st);
-            qlin_write(l.d_w2, d_dense_inter, M, fuse, l.f_write, l.f_ret, d_ffn_out, nullptr);
+            qlin_write(l.d_w2, d_dense_inter, M, fuse, l.f_write, l.f_ret, d_ffn_out, nullptr, i);
         }
+        maybe_ablate_stream(i, M);
     }
     if (m == nm) {
         nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, M, H, R, EPS, st, pack.is_gguf, nullptr);

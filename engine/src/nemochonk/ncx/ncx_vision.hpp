@@ -27,6 +27,12 @@
 
 struct NcxVisionImpl;
 
+enum class NcxVisionExecMode : int {
+    Cpu = 0,
+    Gpu = 1,
+    DynamicGpu = 2,
+};
+
 struct NcxVision {
     NcxVision();
     ~NcxVision();
@@ -43,21 +49,33 @@ struct NcxVision {
     bool allow_tf32 = false;
 
     bool load(const std::string& vision_pack, bool use_gpu, std::string& err);
+    bool load_mode(const std::string& vision_pack, NcxVisionExecMode mode, std::string& err);
     // rgb_chw_normalized: [3, h, w] float, already normalised; h, w multiples of 28.
     // out_bf16: n_tokens*3072 bf16 bit patterns; grid_h = h/28, grid_w = w/28 (merged grid).
     bool encode(const float* rgb_chw_normalized, int h, int w, std::vector<uint16_t>& out_bf16, int& grid_h, int& grid_w,
                 std::string& err);
-    size_t vram_bytes() const;  // weights + scratch held on the GPU
-    size_t ram_bytes() const;   // weights + scratch held in host RAM
-    bool on_gpu() const;
+    // Dynamic GPU encode reusing the caller's cuBLAS handle, CUDA stream, and temporary borrowed VRAM workspace.
+    // If ext_cublas_handle / gpu_workspace are null, temporary resources are created and freed around this call.
+    bool encode_with_workspace(const float* rgb_chw_normalized, int h, int w, std::vector<uint16_t>& out_bf16, int& grid_h,
+                               int& grid_w, void* ext_cublas_handle, void* ext_cuda_stream, void* gpu_workspace,
+                               size_t gpu_workspace_bytes, std::string& err);
+    size_t dynamic_workspace_bytes(int h, int w) const;
+    size_t vram_bytes() const;  // persistent weights + scratch held on the GPU (0 in DynamicGpu / Cpu)
+    size_t ram_bytes() const;   // persistent weights + scratch held in host RAM
+    bool on_gpu() const;        // true for resident Gpu OR DynamicGpu
+    bool is_dynamic() const;    // true for DynamicGpu (streams weights on demand, 0 idle VRAM)
+    const char* mode_name() const;
     // per-stage times (ms) of the last encode: [0] patch+ln_pre, [1] 30 layers, [2] merger+adapter, [3] total
     double last_ms[4] = {0, 0, 0, 0};
 
     std::unique_ptr<NcxVisionImpl> impl;
 };
 
-// Owner rule: GPU when the device has >= 24 GB (cards sold as 24 GB report ~23.5 GiB, so the cut is 22 GiB) or is an
-// integrated/UMA device; otherwise CPU. mode: "auto" (default), "gpu", "cpu".
+// mode: "auto" (default: resident GPU on >= 22 GiB or UMA, DynamicGpu on smaller CUDA GPUs, CPU if no CUDA),
+//       "gpu" (always resident on GPU), "dynamic" (on-demand streaming GPU, 0 idle VRAM), "cpu".
+NcxVisionExecMode ncx_vision_pick_mode(const std::string& mode, int cuda_device, std::string* why = nullptr);
+
+// Legacy helper: true when resident GPU is picked.
 bool ncx_vision_pick_gpu(const std::string& mode, int cuda_device, std::string* why = nullptr);
 
 // Load an image file (PNG/JPEG/BMP/... via stb_image), composite alpha on white, resize (bicubic, PIL-style

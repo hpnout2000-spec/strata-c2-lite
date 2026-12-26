@@ -175,6 +175,39 @@ void pack_bf16(const uint16_t* w, int N, int K, CpuMat& m) {
     }
 }
 
+void pack_f16(const uint16_t* w, int N, int K, CpuMat& m) {
+    m.N = N, m.K = K, m.Kp = (K + 63) / 64 * 64, m.q8 = false, m.fwht = false;
+    m.f.assign((size_t)N * m.Kp, 0.f);
+    for (int n = 0; n < N; ++n) {
+        const size_t nb = (size_t)(n / 16), j = (size_t)(n % 16);
+        for (int k = 0; k < K; ++k) m.f[(nb * m.Kp + k) * 16 + j] = half_to_f(w[(size_t)n * K + k]);
+    }
+}
+
+void pack_f32(const float* w, int N, int K, CpuMat& m) {
+    m.N = N, m.K = K, m.Kp = (K + 63) / 64 * 64, m.q8 = false, m.fwht = false;
+    m.f.assign((size_t)N * m.Kp, 0.f);
+    for (int n = 0; n < N; ++n) {
+        const size_t nb = (size_t)(n / 16), j = (size_t)(n % 16);
+        for (int k = 0; k < K; ++k) m.f[(nb * m.Kp + k) * 16 + j] = w[(size_t)n * K + k];
+    }
+}
+
+void pack_q8_0(const uint8_t* raw, int N, int K, CpuMat& m) {
+    m.N = N, m.K = K, m.Kp = (K + 63) / 64 * 64, m.q8 = false, m.fwht = false;
+    m.f.assign((size_t)N * m.Kp, 0.f);
+    const int bpr = K / 32;
+    for (int n = 0; n < N; ++n) {
+        const size_t nb = (size_t)(n / 16), j = (size_t)(n % 16);
+        for (int b = 0; b < bpr; ++b) {
+            const uint8_t* p = raw + ((size_t)n * bpr + b) * 34;
+            const float d = half_to_f((uint16_t)(p[0] | (p[1] << 8)));
+            for (int t = 0; t < 32; ++t)
+                m.f[(nb * m.Kp + (size_t)b * 32 + t) * 16 + j] = d * (float)(int8_t)p[2 + t];
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // GEMM: 16-column panels, KC=256 k-blocks, MR x 16 register tiles
 // ------------------------------------------------------------------------------------------------
@@ -612,13 +645,14 @@ bool CpuVision::load(const ncx::Pack& pk, std::string& err) {
     auto mat = [&](const std::string& name, CpuMat& m) {
         const ncx::Tensor* t = need(pk, name, -1, err);
         if (!t) return;
-        if (t->code != ncx::C_S8_K && t->code != ncx::C_BF16) {
+        if (t->code != ncx::C_S8_K && t->code != ncx::C_BF16 && t->code != ncx::C_F16 && t->code != ncx::C_F32 &&
+            t->code != ncx::C_Q8_0) {
             if (err.empty()) err = "vision pack: " + name + " has unsupported format " + t->fmt;
             return;
         }
         const int N = (int)t->shape[0];
         const int K = (int)(t->numel() / N);
-        if (N % 16 || (t->code == ncx::C_S8_K && K % 256)) {
+        if (N % 16 || (t->code == ncx::C_S8_K && K % 256) || (t->code == ncx::C_Q8_0 && K % 32)) {
             if (err.empty()) err = "vision pack: " + name + " has an unsupported shape";
             return;
         }
@@ -649,6 +683,9 @@ bool CpuVision::load(const ncx::Pack& pk, std::string& err) {
         const Job& j = jobs[(size_t)i];
         const uint8_t* src = pk.ptr(*j.t);
         if (j.t->code == ncx::C_S8_K) pack_s8k(src, j.N, j.K, j.t->fwht, *j.m);
+        else if (j.t->code == ncx::C_Q8_0) pack_q8_0(src, j.N, j.K, *j.m);
+        else if (j.t->code == ncx::C_F16) pack_f16(reinterpret_cast<const uint16_t*>(src), j.N, j.K, *j.m);
+        else if (j.t->code == ncx::C_F32) pack_f32(reinterpret_cast<const float*>(src), j.N, j.K, *j.m);
         else pack_bf16(reinterpret_cast<const uint16_t*>(src), j.N, j.K, *j.m);
     });
     return true;

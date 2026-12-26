@@ -485,9 +485,13 @@ static uint8_t* ncx_snap_stage(size_t bytes, bool& pinned) {
 
 // Drafter cells for the T rows whose final hidden is in d_final_h, one piece of scratch_rows per mtp_prefill_chunk() call and a sync before each: mtp_kv_only() would loop over the
 // pieces by itself, but embed_rows() fills ONE pinned buffer and only queues its copy, so a later piece overwrites token rows the card has not read yet.
-static void ncx_mtp_rows(Engine& e, const int* ids, int o, int T, int n, bool& have_prev) {
+static void ncx_mtp_rows(Engine& e, const int* ids, int o, int T, int n, bool& have_prev,
+                         const std::vector<size_t>* img_p10 = nullptr, int img_base = 0) {
     bf16* const h = e.d_final_h;
-    const int below = std::max(0, (n - 1) - e.mtp.W_mtp) - 1 - o;  // rows in front of the drafter's window: only its position moves
+    const bool saved_img_active = e.img_active;
+    const size_t saved_img_next = e.img_next;
+    const int first_cell = std::max(0, (n - 1) - e.mtp.W_mtp);
+    const int below = first_cell - 1 - o;  // rows in front of the drafter's window: only its position moves
     for (int r = 0; r < T;) {
         int t = std::min(T, below) - r;
         if (t <= 0) {
@@ -495,10 +499,25 @@ static void ncx_mtp_rows(Engine& e, const int* ids, int o, int T, int n, bool& h
             CK(cudaStreamSynchronize(e.st));
         }
         e.d_final_h = h + (size_t)r * H;
+        if (img_p10 && !img_p10->empty()) {
+            const int c_beg = have_prev ? (o + r - 1) : (o + r);
+            const int run_beg = std::max(c_beg, first_cell);
+            const int tok0 = run_beg + 1;
+            if (tok0 >= img_base && (size_t)(tok0 - img_base) < img_p10->size()) {
+                e.img_active = true;
+                e.img_next = (*img_p10)[(size_t)(tok0 - img_base)];
+            } else {
+                e.img_active = false;
+            }
+        } else {
+            e.img_active = false;
+        }
         mtp_prefill_chunk(e, ids, o + r, t, n, have_prev);
         r += t;
     }
     e.d_final_h = h;
+    e.img_active = saved_img_active;
+    e.img_next = saved_img_next;
 }
 
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
@@ -537,11 +556,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
     }
-    if (!vis && e.pack.is_gguf && !(std::getenv("NCX_SERVE_WARM") && std::atoi(std::getenv("NCX_SERVE_WARM")) == 0)) e.c2_warm(tmax, g_serve_spec ? e.acfg.spec_max_t : 0);
+    if ((!vis || vis->is_dynamic()) && e.pack.is_gguf && !(std::getenv("NCX_SERVE_WARM") && std::atoi(std::getenv("NCX_SERVE_WARM")) == 0)) e.c2_warm(tmax, g_serve_spec ? e.acfg.spec_max_t : 0);
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d\n",
+                "expert_cache_mib=%d mtp=%d images=%d vision_reader=%s prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
-                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0,
+                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, vis ? vis->mode_name() : "none", prefix_cache ? 1 : 0,
                 conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0);
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
@@ -773,30 +792,69 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::vector<uint16_t> all;
             size_t total_new = 0;
             bool bad = false;
-            for (size_t k = img_skip; k < image_paths.size(); ++k) {
-                std::vector<float> chw;
-                int ih = 0, iw = 0, gh = 0, gw = 0;
-                std::string verr;
-                std::vector<uint16_t> emb;
-                try {
-                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
-                        std::printf("ERR image_failed %s\n", verr.c_str());
+            struct LoadedImg { std::vector<float> chw; int ih = 0, iw = 0; size_t k = 0; };
+            std::vector<LoadedImg> imgs_to_enc;
+            size_t max_ws = 0;
+            try {
+                for (size_t k = img_skip; k < image_paths.size(); ++k) {
+                    LoadedImg li;
+                    li.k = k;
+                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, li.chw, &li.ih, &li.iw)) {
+                        std::printf("ERR image_failed cannot_read_image\n");
                         bad = true;
                         break;
                     }
-                } catch (const std::bad_alloc&) {
-                    std::printf("ERR image_failed out_of_memory\n");
-                    bad = true;
-                    break;
-                } catch (const std::exception& ex) {
-                    std::printf("ERR image_failed %s\n", ex.what());
-                    bad = true;
-                    break;
+                    if (vis->is_dynamic()) max_ws = std::max(max_ws, vis->dynamic_workspace_bytes(li.ih, li.iw));
+                    imgs_to_enc.push_back(std::move(li));
                 }
-                const int nt = gh * gw;
-                total_new += (size_t)nt;
-                all.insert(all.end(), emb.begin(), emb.end());
-                new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], nt});
+            } catch (const std::bad_alloc&) {
+                std::printf("ERR image_failed out_of_memory\n");
+                bad = true;
+            } catch (const std::exception& ex) {
+                std::printf("ERR image_failed %s\n", ex.what());
+                bad = true;
+            }
+            if (!bad && !imgs_to_enc.empty()) {
+                struct VisBorrowGuard {
+                    Engine* eng = nullptr;
+                    bool borrowed = false;
+                    ~VisBorrowGuard() { if (borrowed && eng) eng->vision_return(); }
+                } vbg{&e, false};
+                void* ws_ptr = nullptr;
+                size_t ws_cap = 0;
+                if (vis->is_dynamic() && max_ws > 0) {
+                    vbg.borrowed = e.vision_borrow(max_ws, ws_ptr, ws_cap);
+                }
+                for (const LoadedImg& li : imgs_to_enc) {
+                    int gh = 0, gw = 0;
+                    std::string verr;
+                    std::vector<uint16_t> emb;
+                    try {
+                        const bool ok = vis->is_dynamic()
+                            ? vis->encode_with_workspace(li.chw.data(), li.ih, li.iw, emb, gh, gw, e.cb, e.st, ws_ptr, ws_cap, verr)
+                            : vis->encode(li.chw.data(), li.ih, li.iw, emb, gh, gw, verr);
+                        if (!ok) {
+                            std::printf("ERR image_failed %s\n", verr.c_str());
+                            bad = true;
+                            break;
+                        }
+                    } catch (const std::bad_alloc&) {
+                        std::printf("ERR image_failed out_of_memory\n");
+                        bad = true;
+                        break;
+                    } catch (const std::exception& ex) {
+                        std::printf("ERR image_failed %s\n", ex.what());
+                        bad = true;
+                        break;
+                    }
+                    const int nt = gh * gw;
+                    std::fprintf(stderr, "[ncx] vision %s: %dx%d -> %dx%d (%d tok) in %.1f ms (patch %.0f, 30L %.0f, merge %.0f)%s\n",
+                                 vis->mode_name(), li.ih, li.iw, gh, gw, nt, vis->last_ms[3], vis->last_ms[0], vis->last_ms[1], vis->last_ms[2],
+                                 vbg.borrowed ? " [borrowed pool]" : "");
+                    total_new += (size_t)nt;
+                    all.insert(all.end(), emb.begin(), emb.end());
+                    new_live_imgs.push_back(NcxImgSig{req_img_h[li.k], req_img_b[li.k], nt});
+                }
             }
             if (bad) { std::fflush(stdout); continue; }
             size_t n10_tail = 0;
@@ -813,7 +871,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             e.img_active = has_new_img_tokens;
         }
         const double t0 = now_s();
-        bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
+        bool mtp_live = e.mtp.loaded && g_serve_spec;  // the MTP cells are kept in step through this request (including image turns)
         bool have_prev = false;
         if (use_parked) {
             best_parked->used = ++park_clock;
@@ -864,6 +922,15 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         live.insert(live.end(), ids.begin() + reused, ids.end());
         if (mtp_live) e.mtp_begin_request(ids.data(), (int)ids.size());
+        // Prefix count of [IMG] (id 10) tokens in ids[reused .. i) so MTP prefill injects the exact
+        // vision embeddings inside its W_mtp window without disturbing e.img_next used by the trunk.
+        std::vector<size_t> img_p10;
+        if (has_new_img_tokens && mtp_live) {
+            const size_t span = ids.size() - (size_t)reused;
+            img_p10.resize(span + 1, 0);
+            for (size_t i = 0; i < span; ++i) img_p10[i + 1] = img_p10[i] + (ids[(size_t)reused + i] == 10 ? 1u : 0u);
+        }
+        const std::vector<size_t>* img_p10_ptr = img_p10.empty() ? nullptr : &img_p10;
         // ---- prefill ----
         const int n = (int)ids.size();
         live_prompt_len = n;
@@ -883,11 +950,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
         static const int srv_super = []() { const char* v = std::getenv("NCX_SERVE_SUPER"); return v ? std::atoi(v) : 1; }();
         static const int srv_ck_step = []() { const char* v = std::getenv("NCX_SERVE_CKPT_STEP"); return v ? std::atoi(v) : 0; }();
-        const bool planned = srv_super > 0 && !has_new_img_tokens;  // a request with new pictures keeps the old loop
+        const bool planned = srv_super > 0;  // prefill_super() embeds chunks sequentially via embed_rows(), so new pictures use the fast path too
         if (planned && e.pp_on) e.pp_end();  // still on after a reply that ended before its first decode step: that borrow was sized for another read
         const int read_from = o;
         int part = planned ? e.pp_part(pp_main_end - o, tmax) : pp_main_end - o;  // a read far beyond 128K goes by parts, one borrow each
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(part, tmax, planned);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        const int ppc = e.pp_begin(part, tmax, planned);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         if (planned)
         for (;;) {
             const bool last_part = o + part >= pp_main_end;
@@ -934,7 +1001,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                         const int t = std::min(C, ps.M - r);
                         if (mtp_live) {
                             nc_wide_read_rmsnorm(e.d_lm_streams + (size_t)r * R * H, e.readout, e.final_norm, e.d_final_h, t, H, R, EPS, e.st, e.pack.is_gguf, nullptr);
-                            ncx_mtp_rows(e, ids.data(), o + r, t, n, have_prev);
+                            ncx_mtp_rows(e, ids.data(), o + r, t, n, have_prev, img_p10_ptr, reused);
                         }
                         if (k < in.size() && in[k] == r + t) {
                             e.pos = o + r + t;
@@ -944,7 +1011,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     e.pos = pos_end;
                 } else {
                     e.forward(ids.data() + o, ps.M);
-                    if (mtp_live) ncx_mtp_rows(e, ids.data(), o, ps.M, n, have_prev);
+                    if (mtp_live) ncx_mtp_rows(e, ids.data(), o, ps.M, n, have_prev, img_p10_ptr, reused);
                     if (o + ps.M == n) e.logits(ps.M - 1, 1);
                 }
                 CK(cudaStreamSynchronize(e.st));  // the next call refills the pinned token rows of this one; the times below and STOP are about finished work
@@ -969,7 +1036,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (to4k < T) T = to4k;
             if (ppc > tmax && T <= 8 && o + T < n && o + T != pre_tail) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
             e.forward(ids.data() + o, T);
-            if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
+            if (mtp_live) ncx_mtp_rows(e, ids.data(), o, T, n, have_prev, img_p10_ptr, reused);
             o += T;
             if (o == n) e.logits(T - 1, 1);
             if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
@@ -981,6 +1048,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             if (stop_req()) { stopped = true; break; }
         }
+        e.img_active = false;  // all prompt [IMG] tokens consumed; allow c2_step CUDA Graphs during decode
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
             if (e.pp_on) e.pp_end();

@@ -17,6 +17,7 @@
 #include "ncx_c2_experts_pp.hpp"
 #include "ncx_c2_experts.hpp"
 #include "ncx_c2_step.hpp"
+#include "ncx_c2_ablate.hpp"
 #include "ncx_c2_dsa_pp.hpp"
 #include "ncx_c2_gdp_pp.hpp"
 #include "ncx_c2_trunk.hpp"
@@ -651,6 +652,7 @@ struct Engine {
         if (st2) (void)cudaStreamSynchronize(st2);
         if (st3) (void)cudaStreamSynchronize(st3);
         if (st) (void)cudaStreamSynchronize(st);
+        ablate.free();
         if (arch_ready) (void)cudaDeviceSynchronize();
     }
     ncx::Pack pack;
@@ -864,6 +866,13 @@ struct Engine {
     void pp_end(bool last = true);
     int pp_part(int n_tokens, int tmax);
     int pp_next(int n_left, int tmax);
+    // Dynamic GPU vision: temporarily borrow coldest hot expert slots from tier.d_pool and restore them right after encode.
+    std::vector<PPEvict> vis_ev;
+    bool vis_borrowed = false;
+    void* vis_borrow_ptr = nullptr;
+    size_t vis_borrow_bytes = 0;
+    bool vision_borrow(size_t need_bytes, void*& out_ptr, size_t& out_cap);
+    void vision_return();
     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
     void prefill_super(const int* ids, int M_tot, bool want_last_logits);
     void prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits);
@@ -1556,22 +1565,46 @@ struct Engine {
     cudaEvent_t ev_rd = nullptr;  // the routed branch has read the wide streams (the mixer branch may update them)
     bool use_fuse2 = std::getenv("NCX_FUSE2") != nullptr && std::atoi(std::getenv("NCX_FUSE2")) != 0;  // fused route/up/epilogue kernels: off by default (tokens differ from the unfused path, gain < 1%)
     bool fuse_decode_ok(int T) const { return T == 1 && use_fuse2 && !pack.is_gguf && !sub_cb && !peer && !acfg.trunk_dp; }
-    void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra) {
-        if (!pack.is_gguf && !w.bf && !w.is_qsub() && !w.is_iq() && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
+    ncx::c2::AblateState ablate;
+    bool ablate_active_delta(int li) const { return ablate.active && ablate.mode == ncx::c2::AblateMode::DELTA && ablate.layer_on(li); }
+    bool ablate_active_stream(int li) const { return ablate.active && ablate.mode == ncx::c2::AblateMode::STREAM && ablate.layer_on(li); }
+    void wide_write_maybe_ablate(const bf16* u, const bf16* extra, const float* wp, const float* rp, int T, int li) {
+        if (ablate_active_delta(li)) {
+            ncx::c2::launch_wide_write_ablate(d_streams, u, extra, wp, rp, MAX_FORGET, T, H, R, pack.is_gguf,
+                                              ablate.layer_dirs(li), ablate.d_scales, ablate.rank, st);
+        } else {
+            nc_wide_write(d_streams, u, extra, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
+        }
+    }
+    void maybe_ablate_stream(int li, int T) {
+        if (ablate_active_stream(li)) {
+            ncx::c2::launch_ablate_streams(d_streams, T, H, R, ablate.layer_dirs(li), ablate.d_scales, ablate.rank, st);
+        }
+    }
+    void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra, int ablate_layer = -1) {
+        const bool abl = ablate_layer >= 0 && ablate_active_delta(ablate_layer);
+        if (!abl && !pack.is_gguf && !w.bf && !w.is_qsub() && !w.is_iq() && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
             ncx::WrArgs wr;
             wr.streams = d_streams; wr.wp = wp; wr.rp = rp; wr.extra = extra; wr.mf = MAX_FORGET;
             ncx::launch_gemv_q8f_write(w.q, w.sc, x, w.N, w.K, w.fwht, act, CLAMP, wr, st);
             return;
         }
-        if (w.lay && T <= 8 && pack.is_gguf && !sub_cb) {  // product and write in one launch; nothing goes to ybuf
+        if (!abl && w.lay && T <= 8 && pack.is_gguf && !sub_cb) {  // product and write in one launch; nothing goes to ybuf
             ncx::c2::Residual r;
             r.streams = d_streams; r.wp = wp; r.rp = rp; r.extra = extra;
             ncx::c2::launch_lin_residual(w.c2mat(), ncx::c2::Act(x, act, CLAMP), T, r, st);
             return;
         }
         if (act) qlin_act(w, x, T, ybuf); else qlin(w, x, T, ybuf);
-        if (extra) nc_wide_write(d_streams, extra, ybuf, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
-        else nc_wide_write(d_streams, ybuf, nullptr, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
+        if (abl) {
+            if (extra) ncx::c2::launch_wide_write_ablate(d_streams, extra, ybuf, wp, rp, MAX_FORGET, T, H, R, pack.is_gguf,
+                                                         ablate.layer_dirs(ablate_layer), ablate.d_scales, ablate.rank, st);
+            else ncx::c2::launch_wide_write_ablate(d_streams, ybuf, nullptr, wp, rp, MAX_FORGET, T, H, R, pack.is_gguf,
+                                                   ablate.layer_dirs(ablate_layer), ablate.d_scales, ablate.rank, st);
+        } else {
+            if (extra) nc_wide_write(d_streams, extra, ybuf, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
+            else nc_wide_write(d_streams, ybuf, nullptr, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
+        }
     }
     // y[M,N] (float) = W x[M,K]
     void qlin_f32(const QLin& w, const bf16* x, int M, float* y) {
@@ -1715,9 +1748,16 @@ struct Engine {
             if (ev_emb_done) { CK(cudaEventRecord(ev_emb_done, st)); emb_inflight = true; }
             ncx::launch_decode_bf16(embed_t->code, d_emb_raw, T, H, embed_t->fwht, d_e8p, d_emb, st);
         }
-        if (img_active)  // [IMG] (id 10) positions take the next row of the vision encoder output
-            for (int t = 0; t < T; ++t)
-                if (ids[t] == 10 && img_next < img_count) { CK(cudaMemcpyAsync(d_emb + (size_t)t * H, img_emb.data() + img_next * H, (size_t)H * 2, cudaMemcpyHostToDevice, st)); ++img_next; }
+        if (img_active) {  // [IMG] (id 10) positions take the next row of the vision encoder output (coalesce contiguous runs)
+            for (int t = 0; t < T && img_next < img_count; ) {
+                if (ids[t] != 10) { ++t; continue; }
+                int run = 1;
+                while (t + run < T && ids[t + run] == 10 && img_next + (size_t)run < img_count) ++run;
+                CK(cudaMemcpyAsync(d_emb + (size_t)t * H, img_emb.data() + img_next * H, (size_t)run * H * 2, cudaMemcpyHostToDevice, st));
+                img_next += (size_t)run;
+                t += run;
+            }
+        }
     }
 
     // Metadata-only plan of the start VRAM (no GPU needed): trunk + state + scratch + expert tier + CUDA context.
@@ -4122,6 +4162,70 @@ void Engine::pp_end(bool last) {
     pp_ev.clear();
 }
 
+bool Engine::vision_borrow(size_t need_bytes, void*& out_ptr, size_t& out_cap) {
+    out_ptr = nullptr;
+    out_cap = 0;
+    if (vis_borrowed || need_bytes == 0) return false;
+    if (pp_on) pp_end();
+    c2_settle();
+    CK(cudaStreamSynchronize(st));
+    CK(cudaStreamSynchronize(stc));
+    if (tier.full || peer || tier.nhot_active < 4) return false;
+    const size_t hot_base = tier.slot_off[0];
+    const size_t hot_end = tier.slot_off[(size_t)tier.nhot_active - 1] + tier.slot_cap[(size_t)tier.nhot_active - 1];
+    const size_t hot_span = hot_end > hot_base ? hot_end - hot_base : 0;
+    if (hot_span < need_bytes) return false;
+    int k = tier.nhot_active - 1;
+    while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need_bytes) --k;
+    const size_t start = (tier.slot_off[(size_t)k] + 255) & ~(size_t)255;
+    if (hot_end - start < need_bytes) return false;
+    std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    vis_ev.clear();
+    for (int s = k; s < tier.nhot_active; ++s) {
+        const int g = tier.slot_g[(size_t)s];
+        if (g >= 0) {
+            vis_ev.push_back({s, g, tier.last[(size_t)s]});
+            tier.res[(size_t)g] = -1;
+            tier.slot_g[(size_t)s] = -1;
+        }
+    }
+    vis_borrowed = true;
+    vis_borrow_ptr = tier.d_pool + start;
+    vis_borrow_bytes = hot_end - start;
+    out_ptr = vis_borrow_ptr;
+    out_cap = vis_borrow_bytes;
+    return true;
+}
+
+void Engine::vision_return() {
+    if (!vis_borrowed) return;
+    const double t0 = now_s();
+    CK(cudaStreamSynchronize(st));
+    std::vector<int> r_gs, r_slots;
+    r_gs.reserve(vis_ev.size());
+    r_slots.reserve(vis_ev.size());
+    for (const PPEvict& v : vis_ev) {
+        r_gs.push_back(v.g);
+        r_slots.push_back(v.slot);
+        tier.res[(size_t)v.g] = v.slot;
+        tier.slot_g[(size_t)v.slot] = v.g;
+        tier.last[(size_t)v.slot] = v.last;
+    }
+    std::fill(tab_dirty.begin(), tab_dirty.end(), 1);
+    std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    const size_t fb = tier.fetch_bytes;
+    if (!r_gs.empty()) fetch_experts_batch(r_gs.data(), r_slots.data(), (int)r_gs.size(), stc);
+    tier.fetch_bytes = fb;
+    CK(cudaEventRecord(ev_copy, stc));
+    CK(cudaStreamWaitEvent(st, ev_copy, 0));
+    std::fprintf(stderr, "[ncx] vision: restored %zu borrowed expert slots (%.0f MiB) in %.1f ms\n",
+                 r_gs.size(), vis_borrow_bytes / 1048576.0, 1e3 * (now_s() - t0));
+    vis_ev.clear();
+    vis_borrowed = false;
+    vis_borrow_ptr = nullptr;
+    vis_borrow_bytes = 0;
+}
+
 bool Engine::ensure_stage() {
     if (tier.h_stage) return true;
     if (tier.stage_unavailable) return false;
@@ -4253,7 +4357,11 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         if (fused(c)) { ncx::c2::launch_wide(d_streams, pw_on ? &pw : nullptr, reads.begin(), (int)reads.size(), Tc, H, EPS, st); pw_on = false; return; }
         for (const auto& r : reads) nc_wide_read_rmsnorm(d_streams, r.param, r.norm_w, r.out, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
     };
-    auto write_wide = [&](int c, const bf16* u, const bf16* extra, const float* wp, const float* rp) {
+    auto write_wide = [&](int li, int c, const bf16* u, const bf16* extra, const float* wp, const float* rp) {
+        if (ablate_active_delta(li)) {
+            wide_write_maybe_ablate(u, extra, wp, rp, rows_of(c), li);
+            return;
+        }
         if (fused(c)) { pw = {u, extra, wp, rp}; pw_on = true; }
         else nc_wide_write(d_streams, u, extra, wp, rp, MAX_FORGET, rows_of(c), H, R, st, pack.is_gguf);
     };
@@ -4266,8 +4374,8 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         else run_dsa(l.dsa, pos + off, Tc, true);
         const QLin& wo = l.mixer == 1 ? l.gdp.wo : l.dsa.wo;
         bf16* const x = (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o);
-        if (fused(c)) { qlin(wo, x, Tc, d_mixer); write_wide(c, d_mixer, nullptr, l.a_write, l.a_ret); }
-        else qlin_write(wo, x, Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
+        if (fused(c)) { qlin(wo, x, Tc, d_mixer); write_wide(li, c, d_mixer, nullptr, l.a_write, l.a_ret); }
+        else qlin_write(wo, x, Tc, false, l.a_write, l.a_ret, d_mixer, nullptr, li);
     };
     auto plain_layer = [&](int li, int c) {  // no routed experts
         Layer& l = L[(size_t)li];
@@ -4280,8 +4388,12 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         if (l.ffn == 1) {  // d_normed and d_mixer are free again; ffn_at may hold the rows of another chunk
             read_wide(c, {{l.f_read, l.ffn_norm, d_normed}});
             qlin(l.d_w1, d_normed, Tc, d_dense_inter);
-            if (fused(c)) { qlin_act(l.d_w2, d_dense_inter, Tc, d_mixer); write_wide(c, d_mixer, nullptr, l.f_write, l.f_ret); }
-            else qlin_write(l.d_w2, d_dense_inter, Tc, true, l.f_write, l.f_ret, d_mixer, nullptr);
+            if (fused(c)) { qlin_act(l.d_w2, d_dense_inter, Tc, d_mixer); write_wide(li, c, d_mixer, nullptr, l.f_write, l.f_ret); }
+            else qlin_write(l.d_w2, d_dense_inter, Tc, true, l.f_write, l.f_ret, d_mixer, nullptr, li);
+        }
+        if (ablate_active_stream(li)) {
+            if (pw_on) read_wide(c, {});
+            maybe_ablate_stream(li, Tc);
         }
     };
     auto moe_begin = [&](int li, int c) {  // B1 = router + down + mixer
@@ -4311,7 +4423,11 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         else read_wide(c, {{l.f_read, l.ffn_norm, in}});
         qlin(l.sh_w1, in, Tc, d_shared_inter);
         qlin_act(l.sh_w2, d_shared_inter, Tc, d_shared_out);
-        write_wide(c, d_routed_out, d_shared_out, l.f_write, l.f_ret);
+        write_wide(li, c, d_routed_out, d_shared_out, l.f_write, l.f_ret);
+        if (ablate_active_stream(li)) {
+            if (pw_on) read_wide(c, {});
+            maybe_ablate_stream(li, Tc);
+        }
     };
     bool have_h = false;
     auto finish = [&](int c) {  // the last write, with the read before the logits
@@ -5384,13 +5500,16 @@ void Engine::forward(const int* ids, int T) {
     bool ffn_in_ready = false;
     auto mixer_body = [&](Layer& l, bool fuse_ffn_read) {
         if ((dbgp & 4) && l.mixer == 1) return;
+        const int li = (int)(&l - L.data());
         if (!normed_ready) nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, pack.is_gguf, nullptr);
         if (l.mixer == 1) run_gdp(l, T, true);
         else run_dsa(l.dsa, pos, T, true);
         if (rd_wait) CK(cudaStreamWaitEvent(st, ev_rd, 0));  // the routed branch has finished reading the streams
         const QLin& wo = (l.mixer == 1) ? l.gdp.wo : l.dsa.wo;
         bf16* m_in = (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o);
-        if (use_wstep && fuse_ffn_read) {
+        if (ablate_active_delta(li)) {
+            qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr, li);
+        } else if (use_wstep && fuse_ffn_read) {
             qlin(wo, m_in, T, d_mixer);
             pw = {d_mixer, nullptr, l.a_write, l.a_ret};
             flush_wstep(l.f_read, l.ffn_norm, d_ffn_in, nullptr, nullptr, nullptr);
@@ -5399,7 +5518,7 @@ void Engine::forward(const int* ids, int T) {
             qlin(wo, m_in, T, d_mixer);
             pw = {d_mixer, nullptr, l.a_write, l.a_ret};
         } else {
-            qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr);
+            qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr, li);
         }
         pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
         if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
@@ -5623,21 +5742,22 @@ void Engine::forward(const int* ids, int T) {
         if (ov) CK(cudaStreamWaitEvent(st, ev_join, 0));
         else if (l.mixer) mixer_body(l, fuse_mix_ffn);
         hts(2);
+        const int li_cur = (int)(&l - L.data());
         if (l.ffn == 1) {
             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
             qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
             const bool fuse_dact = ((T <= 8 || tpp_ready(l.d_w2, T)) && !l.d_w2.bf && !sub_cb);
             if (!fuse_dact) nc_clamped_relu2_inplace(d_dense_inter, (int64_t)T * 12288, CLAMP, st);
-            if (use_wstep) {
+            if (use_wstep && !ablate_active_delta(li_cur)) {
                 if (fuse_dact) qlin_act(l.d_w2, d_dense_inter, T, d_ffn_out);
                 else qlin(l.d_w2, d_dense_inter, T, d_ffn_out);
                 pw = {d_ffn_out, nullptr, l.f_write, l.f_ret};
             } else {
-                qlin_write(l.d_w2, d_dense_inter, T, fuse_dact, l.f_write, l.f_ret, d_ffn_out, nullptr);
+                qlin_write(l.d_w2, d_dense_inter, T, fuse_dact, l.f_write, l.f_ret, d_ffn_out, nullptr, li_cur);
             }
         } else if (l.ffn == 2 && sh_early_done) {
-            if (use_wstep) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
-            else nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
+            if (use_wstep && !ablate_active_delta(li_cur)) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
+            else wide_write_maybe_ablate(d_routed_out, d_shared_out, l.f_write, l.f_ret, T, li_cur);
             hts(3);
         } else if (l.ffn == 2) {
             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
@@ -5645,7 +5765,7 @@ void Engine::forward(const int* ids, int T) {
             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             const bool late_write = defer_pool || peer || use_wstep;  // the routed output is produced after the shared expert (or deferred via wide_step)
             if (late_write) { if (!(dbgp & 8)) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
-            else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
+            else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out, li_cur);
             hts(3);
             if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
                 run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
@@ -5667,8 +5787,15 @@ void Engine::forward(const int* ids, int T) {
                     sub_cb("routed_out", d_routed_out, (size_t)T * H * 2);
                 }
             }
-            if (use_wstep) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
-            else if (late_write) nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
+            if (use_wstep && !ablate_active_delta(li_cur)) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
+            else if (late_write) wide_write_maybe_ablate(d_routed_out, d_shared_out, l.f_write, l.f_ret, T, li_cur);
+        }
+        if (ablate_active_stream(li_cur)) {
+            if (pw.u0) {
+                nc_wide_write(d_streams, pw.u0, pw.u1, pw.wp, pw.rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
+                pw = {};
+            }
+            maybe_ablate_stream(li_cur, T);
         }
         pmark(l.ffn == 1 ? "ffn_dense" : (l.ffn == 2 ? "ffn_moe_rest" : "other"));
         hts(6);
@@ -5683,7 +5810,7 @@ void Engine::forward(const int* ids, int T) {
     };
     // T <= graph_max_t decode in FULL or direct-mapped pinned RAM mode: position-independent runs of layers (everything
     // except DSA layers, whose kernels take KV position) are captured once as graphs and replayed with one launch per run.
-    const bool graphs = use_graph && acfg.graphs && T <= acfg.graph_max_t && (tier.full || direct_pin_ok) && (!peer || peer->use_direct(T)) && taps_dir.empty() && !prof;
+    const bool graphs = use_graph && acfg.graphs && T <= acfg.graph_max_t && (tier.full || direct_pin_ok) && (!peer || peer->use_direct(T)) && taps_dir.empty() && !tap_cb && !prof;
     const int nl = (int)L.size();
     for (int i = 0; i < nl;) {
         if (graphs && L[(size_t)i].mixer != 2) {
@@ -5703,7 +5830,7 @@ void Engine::forward(const int* ids, int T) {
                 seg_graphs.emplace_back(key, ge);
             }
             CK(cudaGraphLaunch(ge, st));
-            if (use_wstep) pw = pending_after(L[(size_t)(j - 1)]);
+            if (use_wstep) pw = (ablate_active_delta(j - 1) || ablate_active_stream(j - 1)) ? PendingWrite{} : pending_after(L[(size_t)(j - 1)]);
             bi += j - i;
             i = j;
             continue;
@@ -5798,6 +5925,7 @@ void Engine::logits(int row0, int n) {
 #include "ncx_spec2.inc"
 #include "ncx_spec2_cmd.inc"
 #include "ncx_serve.inc"
+#include "ncx_dump_act.inc"
 #include "ncx_tkbench.inc"
 #include "ncx_peer_engine.inc"
 
@@ -5967,16 +6095,18 @@ int main(int argc, char** argv) {
         cmd = "";
         for (int i = 1; i < argc; ++i) {
             if (std::string(argv[i]) == "--serve") cmd = "serve";
+            else if (std::string(argv[i]) == "--dump-act" && cmd.empty()) cmd = "dump-act";
             else if (std::string(argv[i]) == "--info" && cmd.empty()) cmd = "info";
         }
-        if (cmd.empty()) { std::fprintf(stderr, "ncx: no command (use serve / --serve, --info FILE, --version)\n"); return 1; }
+        if (cmd.empty()) { std::fprintf(stderr, "ncx: no command (use serve / --serve, dump-act, --info FILE, --version)\n"); return 1; }
     }
     if (cmd == "pptest") return cmd_pptest();  // sp-pp-trunk: INT8 MMA trunk prefill GEMM unit test (no model)
     if (cmd == "gbench") return ncx::gemv_bench_main();  // trunk GEMV microbench (no model)
 #if defined(STRATA_USE_HIP)
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
-    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
+    std::string model, ids_s, prompts, out, out_dir, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
+    std::string ablate_path, ablate_scale, ablate_layers, ablate_mode = "auto";
     bool info_kv = false;
     bool vision_gpu = false;
     bool kv_arg_set = false;
@@ -6010,6 +6140,12 @@ int main(int argc, char** argv) {
         else if (a == "--gen") gen = std::atoi(nx().c_str());
         else if (a == "--prompts") prompts = nx();
         else if (a == "--out") out = nx();
+        else if (a == "--out-dir") out_dir = nx();
+        else if (a == "--ablate") ablate_path = nx();
+        else if (a == "--ablate-scale") ablate_scale = nx();
+        else if (a == "--ablate-layers") ablate_layers = nx();
+        else if (a == "--ablate-mode") ablate_mode = nx();
+        else if (a == "--dump-act") { /* command selector */ }
         else if (a == "--teacher-dir") teacher_dir = nx();
         else if (a == "--dmtp5") dmtp_path = nx();
         else if (a == "--cpu-experts") cpu_experts_arg = std::atoi(nx().c_str());
@@ -6135,22 +6271,35 @@ int main(int argc, char** argv) {
     NcxVision vision_enc;
     double vision_load_s = 0;
     {
-        // owner rule: the vision encoder runs on the CPU below 24 GB of VRAM (22 GiB cut: a 24 GB card reports ~23.5 GiB), on the GPU above
+        // Vision policy: >= 22 GiB VRAM or integrated/UMA -> resident GPU; smaller CUDA cards -> dynamic GPU
+        // (0 idle VRAM, streams weights layer-by-layer into temporary workspace borrowed from tier.d_pool);
+        // explicit --vision-mode gpu|dynamic|cpu overrides.
         size_t fb = 0, tb = 0;
         CK(cudaSetDevice(0));
         cudaMemGetInfo(&fb, &tb);
         const double budget = (vram_cap > 0 ? std::min(vram_cap, tb / 1073741824.0) : tb / 1073741824.0);
-        vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
+        NcxVisionExecMode vmode = NcxVisionExecMode::Cpu;
+        if (vision_mode == "cpu") vmode = NcxVisionExecMode::Cpu;
+        else if (vision_mode == "gpu") vmode = NcxVisionExecMode::Gpu;
+        else if (vision_mode == "dynamic") vmode = NcxVisionExecMode::DynamicGpu;
+        else vmode = (budget >= 22.0) ? NcxVisionExecMode::Gpu : NcxVisionExecMode::DynamicGpu;
+        vision_gpu = (vmode == NcxVisionExecMode::Gpu);
+        if (const char* tf = std::getenv("NCX_VISION_TF32"); tf && std::atoi(tf) != 0) vision_enc.allow_tf32 = true;
+        if (const char* bf = std::getenv("NCX_VISION_BF16"); bf && std::atoi(bf) != 0) vision_enc.fp32_activations = false;
         if (!vision_pack.empty() && (cmd == "serve" || cmd == "image")) {
             // PR #10403: load vision before e.load() so setup_experts() sizes the pool against its real GPU footprint.
             std::string verr;
             size_t vf0 = 0, vt0 = 0, vf1 = 0, vt1 = 0;
             ncx_mem_info(&vf0, &vt0);
             const double tl = now_s();
-            if (!vision_enc.load(vision_pack, vision_gpu, verr)) { std::fprintf(stderr, "vision load: %s\n", verr.c_str()); return 1; }
+            if (!vision_enc.load_mode(vision_pack, vmode, verr)) { std::fprintf(stderr, "vision load: %s\n", verr.c_str()); return 1; }
             vision_load_s = now_s() - tl;
             ncx_mem_info(&vf1, &vt1);
-            if (vision_enc.on_gpu()) {
+            if (vision_enc.is_dynamic()) {
+                e.vision_loaded_gpu = false;
+                e.vision_loaded_cpu = false;
+                e.vision_gib_plan = 0.0;
+            } else if (vision_enc.on_gpu()) {
                 e.vision_loaded_gpu = true;
                 const size_t vused = std::max(vf0 > vf1 ? vf0 - vf1 : (size_t)0, vision_enc.vram_bytes());
                 e.vision_gib_plan = (double)vused / 1073741824.0;
@@ -6158,7 +6307,9 @@ int main(int argc, char** argv) {
                 e.vision_loaded_cpu = true;
             }
             if (cmd == "serve")
-                std::fprintf(stderr, "[ncx] vision encoder on %s: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n", vision_enc.on_gpu() ? "GPU" : "CPU", vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
+                std::fprintf(stderr, "[ncx] vision encoder on %s: VRAM %.2f GiB, RAM %.3f GiB (%.2fs)\n",
+                             vision_enc.mode_name(), vision_enc.vram_bytes() / 1073741824.0,
+                             vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
         } else if (!vision_pack.empty() && vision_gpu) {
             e.vision_gib_plan = 1.9;
         }
@@ -6182,7 +6333,15 @@ int main(int argc, char** argv) {
         ctx = ctx_need;
     }
     if (!e.load(model, ctx, tmax)) return 1;
+    if (!ablate_path.empty()) {
+        std::string aerr;
+        if (!e.ablate.load(ablate_path, (int)e.L.size(), H, ablate_scale, ablate_layers, ablate_mode, aerr)) {
+            std::fprintf(stderr, "[ablate] error: %s\n", aerr.c_str());
+            return 1;
+        }
+    }
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
+    if (cmd == "dump-act") return cmd_dump_act(e, out_dir.empty() ? out : out_dir, tmax);
     if (cmd == "serve") {
         // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides.
         // In --peer-pool mode GPU0's local hot pool determines synchronous verify misses, so gate auto spec on local pool coverage (#10765).
@@ -6207,22 +6366,38 @@ int main(int argc, char** argv) {
         if (!ncx_load_image_rgb(image_path, 0, 0, chw, &ih, &iw)) { std::fprintf(stderr, "cannot read image %s\n", image_path.c_str()); return 1; }
         int gh = 0, gw = 0;
         double te = now_s();
-        if (!vision_enc.encode(chw.data(), ih, iw, e.img_emb, gh, gw, err)) { std::fprintf(stderr, "vision encode: %s\n", err.c_str()); return 1; }
+        bool enc_ok = false;
+        if (vision_enc.is_dynamic()) {
+            void* ws_ptr = nullptr;
+            size_t ws_cap = 0;
+            const size_t need_ws = vision_enc.dynamic_workspace_bytes(ih, iw);
+            const bool borrowed = e.vision_borrow(need_ws, ws_ptr, ws_cap);
+            enc_ok = vision_enc.encode_with_workspace(chw.data(), ih, iw, e.img_emb, gh, gw, e.cb, e.st, ws_ptr, ws_cap, err);
+            if (borrowed) e.vision_return();
+        } else {
+            enc_ok = vision_enc.encode(chw.data(), ih, iw, e.img_emb, gh, gw, err);
+        }
+        if (!enc_ok) { std::fprintf(stderr, "vision encode: %s\n", err.c_str()); return 1; }
         size_t n10 = 0;
         for (int t : ids) n10 += (t == 10);
-        std::fprintf(stderr, "[ncx] vision %s: image %dx%d -> %dx%d merged grid = %d tokens in %.3fs (load %.1fs); vision VRAM %.2f GiB RAM %.2f GiB; prompt has %zu [IMG] tokens\n",
-                     vision_enc.on_gpu() ? "GPU" : "CPU", ih, iw, gh, gw, gh * gw, now_s() - te, vision_load_s, vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, n10);
+        std::fprintf(stderr, "[ncx] vision %s: image %dx%d -> %dx%d merged grid = %d tokens in %.3fs (load %.2fs); vision VRAM %.2f GiB RAM %.3f GiB; prompt has %zu [IMG] tokens\n",
+                     vision_enc.mode_name(), ih, iw, gh, gw, gh * gw, now_s() - te, vision_load_s, vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, n10);
         if (n10 != (size_t)gh * gw) { std::fprintf(stderr, "prompt [IMG] count %zu != %d image tokens\n", n10, gh * gw); return 1; }
         e.img_count = (size_t)gh * gw;
         e.img_next = 0;
         e.img_active = true;
         e.reset();
         const int img_chunk = std::max(1, e.Tmax);
+        const bool img_no_super = std::getenv("NCX_IMG_NO_SUPER") && std::atoi(std::getenv("NCX_IMG_NO_SUPER")) != 0;
         double t0 = now_s();
-        for (size_t o = 0; o < ids.size(); o += (size_t)img_chunk) {
-            int T = (int)std::min<size_t>((size_t)img_chunk, ids.size() - o);
-            e.forward(ids.data() + o, T);
-            if (o + T == ids.size()) e.logits(T - 1, 1);
+        if (!img_no_super) {
+            e.prefill_prompt(ids.data(), (int)ids.size(), img_chunk, true);
+        } else {
+            for (size_t o = 0; o < ids.size(); o += (size_t)img_chunk) {
+                int T = (int)std::min<size_t>((size_t)img_chunk, ids.size() - o);
+                e.forward(ids.data() + o, T);
+                if (o + T == ids.size()) e.logits(T - 1, 1);
+            }
         }
         e.img_active = false;
         int last = e.argmax_row0();

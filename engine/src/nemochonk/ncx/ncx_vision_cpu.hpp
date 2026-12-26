@@ -71,6 +71,9 @@ struct CpuMat {
 };
 void pack_s8k(const uint8_t* raw, int N, int K, bool fwht, CpuMat& m);
 void pack_bf16(const uint16_t* w, int N, int K, CpuMat& m);
+void pack_f16(const uint16_t* w, int N, int K, CpuMat& m);
+void pack_f32(const float* w, int N, int K, CpuMat& m);
+void pack_q8_0(const uint8_t* raw, int N, int K, CpuMat& m);
 
 // Y[M, N] (fp32) = X[M, K] W^T.  X rows have stride ldx >= K; X is transformed (FWHT / padding) into the pool scratch.
 void cpu_linear(Pool& pool, const CpuMat& W, const float* X, int M, size_t ldx, float* Y, std::vector<float>& xscratch);

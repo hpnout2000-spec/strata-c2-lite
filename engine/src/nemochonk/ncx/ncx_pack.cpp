@@ -149,6 +149,7 @@ int code_from_name(const std::string& n) {
     if (n == "S8_K") return C_S8_K;
     if (n == "MXFP4") return C_MXFP4;
     if (n == "BF16") return C_BF16;
+    if (n == "F16") return C_F16;
     if (n == "F32") return C_F32;
     if (n == "I32") return C_I32;
     if (n == "I16") return C_I16;
@@ -182,7 +183,7 @@ uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols) {
         case C_S6_K: return n / 256 * 198;
         case C_S8_K: return n / 256 * 262;
         case C_MXFP4: return n / 2 + n / 32;
-        case C_BF16: case C_I16: case C_U16: return n * 2;
+        case C_BF16: case C_F16: case C_I16: case C_U16: return n * 2;
         case C_F32: case C_I32: return n * 4;
         case C_U8: return n;
         case C_IQ1_M:   return n / 256 * 56;
@@ -563,6 +564,7 @@ bool Pack::open(const std::string& p, std::string& err) {
 static int gguf_type_to_ncx_code(uint32_t gt) {
     switch (gt) {
         case 0:  return C_F32;
+        case 1:  return C_F16;
         case 8:  return C_Q8_0;
         case 12: return C_Q4_K;
         case 16: return C_IQ2_XXS;
@@ -586,6 +588,7 @@ static int gguf_type_to_ncx_code(uint32_t gt) {
 static const char* ncx_code_name(int c) {
     switch (c) {
         case C_F32: return "F32";
+        case C_F16: return "F16";
         case C_BF16: return "BF16";
         case C_Q8_0: return "Q8_0";
         case C_Q4_K: return "Q4_K";
@@ -652,14 +655,17 @@ bool Pack::open_gguf(std::string& err) {
     uint64_t alignment = 32;
     int n_blocks = 40, n_nextn = 0;
     n_experts = 512;
-    std::string arch;
+    std::string arch, clip_proj;
+    int clip_blocks = 30;
     for (uint64_t i = 0; i < nkv; ++i) {
         std::string k;
         uint32_t vt = 0;
         if (!rstr(k) || !r32(vt)) return false;
         if (k == "general.architecture" && vt == 8) { if (!rstr(arch)) return false; continue; }
+        if (k == "clip.projector_type" && vt == 8) { if (!rstr(clip_proj)) return false; continue; }
         if (k == "general.alignment" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; if (v) alignment = v; continue; }
         if (k == "nemochonk.block_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_blocks = (int)v; continue; }
+        if (k == "clip.vision.block_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; clip_blocks = (int)v; continue; }
         if (k == "nemochonk.nextn_predict_layers" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_nextn = (int)v; continue; }
         if (k == "nemochonk.expert_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_experts = (int)v; continue; }
         // the engine has these built in: a file that says otherwise would be computed wrong, without a word
@@ -668,7 +674,10 @@ bool Pack::open_gguf(std::string& err) {
             {"nemochonk.expert_weights_scale", 3.16}, {"nemochonk.expert_gating_func", 2}, {"nemochonk.moe_latent_size", 768}, {"nemochonk.attention.head_count", 16},
             {"nemochonk.attention.key_length", 256}, {"nemochonk.attention.value_length", 256}, {"nemochonk.attention.layer_norm_rms_epsilon", 1e-5}, {"nemochonk.attention.layer_norm_epsilon", 1e-6},
             {"nemochonk.attention.indexer.head_count", 4}, {"nemochonk.attention.indexer.key_length", 128}, {"nemochonk.attention.indexer.top_k", 2048}, {"nemochonk.ssm.conv_kernel", 4},
-            {"nemochonk.ssm.group_count", 24}, {"nemochonk.ssm.state_size", 128}, {"nemochonk.ssm.inner_size", 1536}, {"nemochonk.hyper_connection.count", 3}};
+            {"nemochonk.ssm.group_count", 24}, {"nemochonk.ssm.state_size", 128}, {"nemochonk.ssm.inner_size", 1536}, {"nemochonk.hyper_connection.count", 3},
+            {"clip.vision.embedding_length", 2048}, {"clip.vision.feed_forward_length", 6144}, {"clip.vision.attention.head_count", 16},
+            {"clip.vision.patch_size", 14}, {"clip.vision.projection_dim", 3072}, {"clip.vision.spatial_merge_size", 2},
+            {"clip.vision.attention.layer_norm_epsilon", 1e-5}, {"clip.rope.freq_base", 10000.0}};
         if (k == "nemochonk.ssm.decay_min") { err = "gguf sets " + k + ", which this engine does not apply"; return false; }
         const double* want = nullptr;
         for (const auto& x : fixed) if (k == x.key) want = &x.v;
@@ -683,7 +692,12 @@ bool Pack::open_gguf(std::string& err) {
         }
         if (!skip_val(vt)) return false;
     }
-    if (arch != "nemochonk") { err = "gguf general.architecture is not nemochonk (got '" + arch + "')"; return false; }
+    const bool is_clip = (arch == "clip");
+    if (!is_clip && arch != "nemochonk") { err = "gguf general.architecture is not nemochonk or clip (got '" + arch + "')"; return false; }
+    if (is_clip) {
+        if (!clip_proj.empty() && clip_proj != "pixtral") { err = "gguf clip.projector_type is not pixtral (got '" + clip_proj + "')"; return false; }
+        if (clip_blocks != 30) { err = "gguf clip.vision.block_count is " + std::to_string(clip_blocks) + ", expected 30"; return false; }
+    }
 
     if (n_nextn > 0 && n_nextn < n_blocks) n_blocks -= n_nextn;  // block_count includes the MTP block(s)
 
@@ -712,7 +726,7 @@ bool Pack::open_gguf(std::string& err) {
     const uint64_t data_start = ((pos + alignment - 1) / alignment) * alignment;
     for (auto& t : raws) {
         t.off = data_start + t.rel_off;
-        if (t.code == 0) { err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name; return false; }
+        if (t.code == 0 || (!is_clip && t.code == C_F16)) { err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name; return false; }
         uint64_t cols = t.dims.empty() ? 1 : t.dims[0];
         uint64_t rows = 1;
         for (size_t d = 1; d < t.dims.size(); ++d) rows *= t.dims[d];
@@ -735,7 +749,11 @@ bool Pack::open_gguf(std::string& err) {
         t.fwht = false;
         t.synth_idx = -1;
         // GGUF dims are [cols, rows, ...]; ncx Tensor::shape is [rows, cols]
-        if (r->dims.size() >= 2) t.shape = {(int64_t)r->dims[1], (int64_t)r->dims[0]};
+        if (r->dims.size() >= 4) {
+            int64_t flat_k = 1;
+            for (size_t d = 0; d + 1 < r->dims.size(); ++d) flat_k *= (int64_t)r->dims[d];
+            t.shape = {(int64_t)r->dims.back(), flat_k};
+        } else if (r->dims.size() >= 2) t.shape = {(int64_t)r->dims[1], (int64_t)r->dims[0]};
         else if (r->dims.size() == 1) t.shape = {(int64_t)r->dims[0]};
         index[t.name] = (int)tensors.size();
         tensors.push_back(std::move(t));
@@ -753,6 +771,56 @@ bool Pack::open_gguf(std::string& err) {
         index[t.name] = (int)tensors.size();
         tensors.push_back(std::move(t));
     };
+
+    if (is_clip) {
+        auto add_norm_f32 = [&](const std::string& dst_name, const RawT* r) -> bool {
+            if (!r) { err = "mmproj gguf missing norm tensor for " + dst_name; return false; }
+            if (r->code == C_F32) { add_alias(dst_name, r); return true; }
+            if (r->code != C_BF16 && r->code != C_F16) { err = "mmproj gguf unsupported norm dtype for " + r->name; return false; }
+            const uint64_t n = r->dims.empty() ? 0 : r->dims[0];
+            std::vector<uint8_t> buf((size_t)n * 4);
+            float* dst = reinterpret_cast<float*>(buf.data());
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(map + r->off);
+            for (uint64_t i = 0; i < n; ++i) {
+                if (r->code == C_BF16) {
+                    uint32_t u = (uint32_t)src[i] << 16;
+                    std::memcpy(&dst[i], &u, 4);
+                } else {
+                    const uint16_t h = src[i];
+                    const uint32_t s = (uint32_t)(h >> 15) << 31, e = (h >> 10) & 31, m = h & 1023;
+                    if (e == 0) {
+                        float f = m ? (float)m * (1.0f / 16777216.0f) : 0.0f;
+                        dst[i] = (h >> 15) ? -f : f;
+                    } else {
+                        uint32_t u = (e == 31) ? (s | 0x7F800000u | (m << 13)) : (s | ((e + 112) << 23) | (m << 13));
+                        std::memcpy(&dst[i], &u, 4);
+                    }
+                }
+            }
+            add_synth(dst_name, C_F32, {(int64_t)n}, std::move(buf));
+            return true;
+        };
+        add_alias("vision_encoder.patch_conv.weight", find_raw("v.patch_embd.weight"));
+        if (!add_norm_f32("vision_encoder.ln_pre.weight", find_raw("v.pre_ln.weight"))) return false;
+        for (int l = 0; l < clip_blocks; ++l) {
+            const std::string gp = "v.blk." + std::to_string(l) + ".";
+            const std::string dp = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
+            if (!add_norm_f32(dp + "attention_norm.weight", find_raw(gp + "ln1.weight"))) return false;
+            if (!add_norm_f32(dp + "ffn_norm.weight", find_raw(gp + "ln2.weight"))) return false;
+            add_alias(dp + "attention.wq.weight", find_raw(gp + "attn_q.weight"));
+            add_alias(dp + "attention.wk.weight", find_raw(gp + "attn_k.weight"));
+            add_alias(dp + "attention.wv.weight", find_raw(gp + "attn_v.weight"));
+            add_alias(dp + "attention.wo.weight", find_raw(gp + "attn_out.weight"));
+            add_alias(dp + "feed_forward.w1.weight", find_raw(gp + "ffn_gate.weight"));
+            add_alias(dp + "feed_forward.w2.weight", find_raw(gp + "ffn_down.weight"));
+            add_alias(dp + "feed_forward.w3.weight", find_raw(gp + "ffn_up.weight"));
+        }
+        if (!add_norm_f32("pre_mm_projector_norm.weight", find_raw("mm.input_norm.weight"))) return false;
+        add_alias("patch_merger.merging_layer.weight", find_raw("mm.patch_merger.weight"));
+        add_alias("vision_language_adapter.w_in.weight", find_raw("mm.1.weight"));
+        add_alias("vision_language_adapter.w_out.weight", find_raw("mm.2.weight"));
+        return true;
+    }
     auto add_hc_mix_diag = [&](const std::string& dst_name, const RawT* r) -> bool {
         if (!r || r->code != C_F32 || r->bytes < 36) { err = "bad hc_mix tensor for " + dst_name; return false; }
         std::vector<uint8_t> buf(12);
